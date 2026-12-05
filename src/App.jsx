@@ -7,6 +7,7 @@ import {
   Clock,
   CreditCard,
   Download,
+  ExternalLink,
   Fingerprint,
   Globe,
   HeartHandshake,
@@ -32,6 +33,14 @@ import {
   selectPaymentMethod,
 } from './services/fxService';
 import {
+  confirmServerPayment,
+  ensureBackendSession,
+  fetchBackendWallet,
+  lockServerQuote,
+  syncServerVouchers,
+  updateServerControls,
+} from './services/apiClient';
+import {
   createInitialState,
   generateSignedVoucher,
   getDestination,
@@ -49,6 +58,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('pay'); // 'pay' | 'trip' | 'safety' | 'receipts'
   const [toast, setToast] = useState(null);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [backendOnline, setBackendOnline] = useState(false);
 
   // Payment & 60s Rate-Lock Checkout State
   const [customMerchant, setCustomMerchant] = useState('');
@@ -65,6 +75,66 @@ export default function App() {
   const [checkoutError, setCheckoutError] = useState('');
   const [atmNotice, setAtmNotice] = useState(null);
   const [offlineTopUpAmt, setOfflineTopUpAmt] = useState('');
+
+  // Bootstrap backend session & hydrate wallet/transactions from SQLite if available
+  useEffect(() => {
+    let active = true;
+    async function initBackend() {
+      const session = await ensureBackendSession(state.homeCurrency);
+      if (!active || !session) return;
+      setBackendOnline(true);
+
+      const remote = await fetchBackendWallet();
+      if (!active || !remote?.wallet) return;
+
+      setState((prev) => {
+        const mappedTxs = Array.isArray(remote.transactions)
+          ? remote.transactions.map((row) => ({
+              id: row.id,
+              type: row.type,
+              merchant: row.merchant,
+              category: row.category,
+              merchantAmount: row.merchant_amount,
+              merchantCurrency: row.merchant_currency,
+              totalHomeDebit: row.total_home_debit,
+              homeCurrency: row.home_currency,
+              midMarketRate: row.mid_market_rate,
+              feeHome: row.fee_home,
+              savedVsBank: row.saved_vs_bank,
+              methodLabel: row.method_label,
+              providerRef: row.provider_ref,
+              voucher: row.voucher_id
+                ? { voucherId: row.voucher_id, status: row.voucher_status || 'SYNCED' }
+                : null,
+              timestamp: row.created_at,
+            }))
+          : prev.transactions;
+
+        return {
+          ...prev,
+          homeCurrency: remote.user?.home_currency || prev.homeCurrency,
+          balance: typeof remote.wallet.balance === 'number' ? remote.wallet.balance : prev.balance,
+          isFrozen: Boolean(remote.wallet.is_frozen),
+          intlActivated: Boolean(remote.wallet.intl_enabled),
+          cardLast4: remote.wallet.card_last4 || prev.cardLast4,
+          limits: {
+            ...prev.limits,
+            dailyLimit: remote.wallet.daily_limit ?? prev.limits.dailyLimit,
+            perTxLimit: remote.wallet.per_tx_limit ?? prev.limits.perTxLimit,
+          },
+          trip: {
+            ...prev.trip,
+            budget: remote.wallet.trip_budget ?? prev.trip.budget,
+          },
+          transactions: mappedTxs.length > 0 ? mappedTxs : prev.transactions,
+        };
+      });
+    }
+    initBackend();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Persist state & sync dark class on <html>
   useEffect(() => {
@@ -100,7 +170,40 @@ export default function App() {
   const tripStats = useMemo(() => getTripStats(state), [state]);
   const todaySpend = useMemo(() => getTodaySpend(state.transactions), [state.transactions]);
 
+  const categoryBreakdown = useMemo(() => {
+    const totals = {};
+    let totalSpent = 0;
+
+    for (const tx of state.transactions) {
+      if (tx.type !== 'PAYMENT') continue;
+      const cat = tx.category || 'Other';
+      const amt = Number(tx.totalHomeDebit) || 0;
+      totals[cat] = (totals[cat] || 0) + amt;
+      totalSpent += amt;
+    }
+
+    return Object.entries(totals)
+      .map(([category, amount]) => ({
+        category,
+        amount,
+        percent: totalSpent > 0 ? Math.round((amount / totalSpent) * 100) : 0,
+      }))
+      .sort((a, b) => b.amount - a.amount);
+  }, [state.transactions]);
+
   const showToast = (msg, type = 'success') => setToast({ msg, type });
+
+  const buildUpiIntentUrl = (item, quote) => {
+    if (!item?.upiId) return null;
+    const amt = quote ? quote.merchantAmount : item.amount;
+    const params = new URLSearchParams({
+      pa: item.upiId,
+      pn: item.merchant || 'Merchant',
+      am: String(amt),
+      cu: quote?.merchantCurrency || item.currency || 'INR',
+    });
+    return `upi://pay?${params.toString()}`;
+  };
 
   // Start a payment quote (from sample QR, camera/parsed QR, or custom bill)
   const initiatePayment = async (item) => {
@@ -128,6 +231,43 @@ export default function App() {
     setCheckoutMerchant(item);
     setQuoteLoading(true);
 
+    // Try server-locked 60s quote first
+    if (!state.isOfflineMode) {
+      const serverRes = await lockServerQuote({
+        merchantName: item.merchant,
+        merchantAmount: Number(item.amount),
+        merchantCurrency: item.currency,
+        acceptsUPI: item.acceptsUPI,
+        acceptsCard: item.acceptsCard,
+      });
+
+      if (serverRes?.quote && !serverRes.error) {
+        const q = serverRes.quote;
+        setBackendOnline(true);
+        setActiveQuote({
+          id: q.id,
+          merchantAmount: q.merchant_amount,
+          merchantCurrency: q.merchant_currency,
+          homeCurrency: q.home_currency,
+          midMarketRate: q.mid_market_rate,
+          feePercent: q.fee_percent,
+          feeHome: q.fee_home,
+          totalHomeDebit: q.total_home_debit,
+          savedVsBank: q.saved_vs_bank,
+          expiresAt: q.expires_at,
+          serverBacked: true,
+          routing: {
+            ...routing,
+            method: q.method,
+            label: q.method_label,
+          },
+        });
+        setQuoteLoading(false);
+        return;
+      }
+    }
+
+    // Fallback to client-side rate fetch + lock
     const fx = await fetchMidMarketRate(
       item.currency,
       state.homeCurrency,
@@ -143,11 +283,11 @@ export default function App() {
       routing,
     });
 
-    setActiveQuote(quote);
+    setActiveQuote({ ...quote, serverBacked: false });
     setQuoteLoading(false);
   };
 
-  const handleConfirmPayment = (useBiometric = false) => {
+  const handleConfirmPayment = async (useBiometric = false) => {
     if (!activeQuote || !checkoutMerchant) return;
 
     const needsAuth =
@@ -165,6 +305,24 @@ export default function App() {
     }
 
     const isOfflineTx = state.isOfflineMode;
+    let providerRef = null;
+
+    if (!isOfflineTx && activeQuote.serverBacked && activeQuote.id) {
+      const serverPay = await confirmServerPayment({
+        quoteId: activeQuote.id,
+        pin: pinInput || state.pin,
+        biometricApproved: useBiometric || !needsAuth,
+        category: checkoutMerchant.category || 'Other',
+      });
+      if (serverPay?.error) {
+        setCheckoutError(serverPay.error);
+        return;
+      }
+      if (serverPay?.settlement?.providerRef) {
+        providerRef = serverPay.settlement.providerRef;
+      }
+    }
+
     const voucher = isOfflineTx
       ? generateSignedVoucher(activeQuote, checkoutMerchant.merchant)
       : null;
@@ -173,6 +331,7 @@ export default function App() {
       id: `TX-${Date.now().toString(36).toUpperCase()}`,
       type: 'PAYMENT',
       merchant: checkoutMerchant.merchant,
+      upiId: checkoutMerchant.upiId || null,
       category: checkoutMerchant.category || 'Other',
       merchantAmount: activeQuote.merchantAmount,
       merchantCurrency: activeQuote.merchantCurrency,
@@ -182,6 +341,7 @@ export default function App() {
       feeHome: activeQuote.feeHome,
       savedVsBank: activeQuote.savedVsBank,
       methodLabel: activeQuote.routing.label,
+      providerRef,
       isOffline: isOfflineTx,
       voucher,
       timestamp: Date.now(),
@@ -209,7 +369,7 @@ export default function App() {
     );
   };
 
-  const handleHomeCurrencyChange = (newCurrency) => {
+  const handleHomeCurrencyChange = async (newCurrency) => {
     const fresh = createInitialState(newCurrency, state.trip.destinationId);
     setState((prev) => ({
       ...fresh,
@@ -217,6 +377,7 @@ export default function App() {
     }));
     setActiveQuote(null);
     setCheckoutMerchant(null);
+    await updateServerControls({ homeCurrency: newCurrency });
     showToast(`Switched home currency to ${newCurrency}`);
   };
 
@@ -254,10 +415,12 @@ export default function App() {
     showToast(`Pre-authorized ${formatMoney(amt, state.homeCurrency)} for offline use.`);
   };
 
-  const handleToggleOffline = () => {
+  const handleToggleOffline = async () => {
     const goingOffline = !state.isOfflineMode;
     if (!goingOffline && state.offlineWallet.pendingVouchers.length > 0) {
-      const count = state.offlineWallet.pendingVouchers.length;
+      const pending = state.offlineWallet.pendingVouchers;
+      const count = pending.length;
+      await syncServerVouchers(pending);
       setState((prev) => ({
         ...prev,
         isOfflineMode: false,
@@ -303,13 +466,14 @@ export default function App() {
     showToast(`Received emergency top-up of ${formatMoney(bonus, state.homeCurrency)}!`);
   };
 
-  const handleReissueCard = () => {
+  const handleReissueCard = async () => {
     const newLast4 = Math.floor(1000 + Math.random() * 9000).toString();
     setState((prev) => ({
       ...prev,
       isFrozen: false,
       cardLast4: newLast4,
     }));
+    await updateServerControls({ isFrozen: false, cardLast4: newLast4 });
     showToast(`Old card terminated. New virtual card •••• ${newLast4} active.`);
   };
 
@@ -337,6 +501,8 @@ export default function App() {
     showToast('Trip expense summary downloaded.');
   };
 
+  const upiIntentHref = buildUpiIntentUrl(checkoutMerchant, activeQuote);
+
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex justify-center">
       {/* Mobile-first single-screen container */}
@@ -352,7 +518,7 @@ export default function App() {
                 <div className="flex items-center gap-1.5">
                   <h1 className="font-bold text-base tracking-tight">Border Pay</h1>
                   <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                    PROTOTYPE
+                    {backendOnline ? 'SQLITE SYNC' : 'PROTOTYPE'}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -505,6 +671,11 @@ export default function App() {
                           {activeQuote.routing.label}
                         </span>
                         <h2 className="font-bold text-base">{checkoutMerchant.merchant}</h2>
+                        {checkoutMerchant.upiId && (
+                          <p className="text-[11px] font-mono text-slate-500">
+                            UPI ID: {checkoutMerchant.upiId}
+                          </p>
+                        )}
                       </div>
                       <button
                         onClick={() => {
@@ -604,9 +775,18 @@ export default function App() {
                       onClick={() => handleConfirmPayment(false)}
                       className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-semibold text-sm flex items-center justify-center gap-1.5 shadow-sm"
                     >
-                      <CheckCircle2 className="w-4 h-4" /> Confirm & Pay{' '}
+                      <CheckCircle2 className="w-4 h-4" /> Confirm & Log{' '}
                       {formatMoney(activeQuote.totalHomeDebit, activeQuote.homeCurrency)}
                     </button>
+
+                    {upiIntentHref && (
+                      <a
+                        href={upiIntentHref}
+                        className="w-full py-2 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-300 text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" /> Launch UPI App on Phone (GPay / PhonePe)
+                      </a>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -844,9 +1024,11 @@ export default function App() {
                     <input
                       type="checkbox"
                       checked={state.intlActivated}
-                      onChange={(e) =>
-                        setState((prev) => ({ ...prev, intlActivated: e.target.checked }))
-                      }
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        setState((prev) => ({ ...prev, intlActivated: checked }));
+                        await updateServerControls({ intlEnabled: checked });
+                      }}
                       className="w-4 h-4 accent-emerald-600"
                     />
                   </div>
@@ -902,9 +1084,11 @@ export default function App() {
                   </h2>
                   <div className="grid grid-cols-2 gap-2">
                     <button
-                      onClick={() =>
-                        setState((prev) => ({ ...prev, isFrozen: !prev.isFrozen }))
-                      }
+                      onClick={async () => {
+                        const nextFrozen = !state.isFrozen;
+                        setState((prev) => ({ ...prev, isFrozen: nextFrozen }));
+                        await updateServerControls({ isFrozen: nextFrozen });
+                      }}
                       className={`py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 ${
                         state.isFrozen
                           ? 'bg-emerald-600 text-white'
@@ -955,12 +1139,14 @@ export default function App() {
                       <input
                         type="number"
                         value={state.limits.dailyLimit}
-                        onChange={(e) =>
+                        onChange={async (e) => {
+                          const val = Math.max(0, Number(e.target.value));
                           setState((prev) => ({
                             ...prev,
-                            limits: { ...prev.limits, dailyLimit: Math.max(0, Number(e.target.value)) },
-                          }))
-                        }
+                            limits: { ...prev.limits, dailyLimit: val },
+                          }));
+                          await updateServerControls({ dailyLimit: val });
+                        }}
                         className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent"
                       />
                     </div>
@@ -971,12 +1157,14 @@ export default function App() {
                       <input
                         type="number"
                         value={state.limits.perTxLimit}
-                        onChange={(e) =>
+                        onChange={async (e) => {
+                          const val = Math.max(0, Number(e.target.value));
                           setState((prev) => ({
                             ...prev,
-                            limits: { ...prev.limits, perTxLimit: Math.max(0, Number(e.target.value)) },
-                          }))
-                        }
+                            limits: { ...prev.limits, perTxLimit: val },
+                          }));
+                          await updateServerControls({ perTxLimit: val });
+                        }}
                         className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent"
                       />
                     </div>
@@ -1036,6 +1224,32 @@ export default function App() {
                   </div>
                 )}
 
+                {categoryBreakdown.length > 0 && (
+                  <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                    <h3 className="font-bold text-xs uppercase tracking-wider text-slate-500">
+                      Spending by Category
+                    </h3>
+                    <div className="space-y-2">
+                      {categoryBreakdown.map((item) => (
+                        <div key={item.category} className="space-y-1">
+                          <div className="flex justify-between font-medium">
+                            <span>{item.category}</span>
+                            <span>
+                              {formatMoney(item.amount, state.homeCurrency)} ({item.percent}%)
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-emerald-500 rounded-full"
+                              style={{ width: `${item.percent}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {state.transactions.length === 0 ? (
                   <p className="text-xs text-slate-500 text-center py-8">
                     No receipts yet. Tap a sample QR in the Pay tab to test a transaction.
@@ -1056,6 +1270,11 @@ export default function App() {
                               minute: '2-digit',
                             })}
                           </p>
+                          {tx.providerRef && (
+                            <p className="text-[10px] font-mono text-slate-400">
+                              Ref: {tx.providerRef}
+                            </p>
+                          )}
                           {tx.voucher && (
                             <span
                               className={`inline-block text-[10px] font-mono px-1.5 py-0.5 rounded ${
