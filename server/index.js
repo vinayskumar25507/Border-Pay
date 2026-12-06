@@ -1,10 +1,15 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import db from './db.js';
-import { executeSettlement, verifyOfflineVoucherSignature } from './settlementAdapter.js';
+import {
+  executeSettlement,
+  getActiveProvider,
+  verifyOfflineVoucherSignature,
+} from './settlementAdapter.js';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -258,5 +263,5 @@ app.patch('/api/wallet/controls', authMiddleware, (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Border Pay API running on http://localhost:${PORT}`);
+  console.log(`Border Pay API running on http://localhost:${PORT} [provider: ${getActiveProvider()}]`);
 });

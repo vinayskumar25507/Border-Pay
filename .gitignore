@@ -25,3 +25,5 @@ dist-ssr
 
 # Local SQLite database file
 server/borderpay.db*
+
+.env
